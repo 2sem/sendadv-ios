@@ -9,8 +9,6 @@ import SwiftUI
 import SwiftData
 
 protocol RecipientListScreenModel {
-    var phoneNumbers: [String] { get set }
-    
     func toggleRule(_ rule: RecipientsRule, isEnabled: Bool)
     func deleteRule(_ rule: RecipientsRule, modelContext: ModelContext)
     func phoneNumbers(for rules: [RecipientsRule], allowAll: Bool) async throws(SendError) -> [String]
@@ -27,9 +25,7 @@ class SARecipientListScreenModel: RecipientListScreenModel {
     }
     
     var state: State = .idle
-    
-    var phoneNumbers: [String] = []
-    
+
     func toggleRule(_ rule: RecipientsRule, isEnabled: Bool) {
         rule.enabled = isEnabled
     }

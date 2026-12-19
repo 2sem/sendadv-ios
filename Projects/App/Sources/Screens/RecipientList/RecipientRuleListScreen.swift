@@ -69,14 +69,8 @@ struct RecipientRuleListScreen: View {
     @State private var showingSettingsAlert = false
     @State private var showingNoContactsAlert = false
     @State private var viewModel = SARecipientListScreenModel()
-    @State private var messageComposerState: MessageComposeState = .unknown
-	@State private var isBatchSending = false
-	@State private var allPhoneNumbers: [String] = []
-	@State private var currentBatchIndex: Int = 0
-	@State private var activeBatchNumber: Int = 1
-	@State private var totalBatchCount: Int = 1
-	@State private var totalRecipientCount: Int = 0
-	@State private var batchProgressText: String = ""
+	@State private var composerOutcome: SendHistoryRules.BatchOutcome?
+	@State private var sendSession: SendBatchSession?
 	@State private var isAdFree: Bool = LSDefaults.isAdFree
 	@State private var isEditingRules = false
 	@State private var rulePendingDeletion: RecipientsRule?
@@ -86,8 +80,6 @@ struct RecipientRuleListScreen: View {
 	@State private var sendButtonFrame: CGRect = .zero
 	@Query(sort: \MessageTemplate.createdAt, order: .reverse) private var messageTemplates: [MessageTemplate]
 	@State private var selectedTemplateID: PersistentIdentifier?
-	/// Body captured when the user taps Continue; carried into the composer through the sheet item.
-	@State private var pendingComposerBody: String?
 	@State private var showingTemplates = false
 	@State private var showingTemplateManager = false
 	@State private var templateManagerStartsWithEditor = false
@@ -96,14 +88,10 @@ struct RecipientRuleListScreen: View {
 	@State private var showingHistory = false
 	/// Record of the send session in progress; created when the first composer is presented.
 	@State private var currentHistory: SendHistory?
-	/// Message body carried over from a resend; used when no template is picked.
-	@State private var resendBody: String?
-	@State private var resendSkippedCount = 0
 	@State private var duplicateSentDate: Date?
 	private let sendButtonBottomPadding: CGFloat = 24
 	private let scrollBottomClearance: CGFloat = 16
 	private let screenCoordinateSpace = "RecipientRuleListScreen"
-	    private let batchSize: Int = 20
 	    private let addFirstFilterTip = AddFirstFilterTip()
 	    @State private var isAddFirstFilterTipVisible = false
 
@@ -343,14 +331,17 @@ struct RecipientRuleListScreen: View {
             isAdFree = LSDefaults.isAdFree
         }
         .animation(.easeInOut(duration: 0.25), value: isAdFree)
-        .sheet(item: $composerRequest) { request in
+        .sheet(item: $composerRequest, onDismiss: handleComposerDismiss) { request in
 			ZStack {
 				MessageComposerView(
 					recipients: request.recipients,
 					messageBody: request.messageBody,
-					composeState: $messageComposerState,
 					isLoading: $isMessageComposerLoading
-				)
+				) { state in
+					guard composerRequest?.id == request.id else { return }
+					composerOutcome = historyOutcome(for: state)
+					composerRequest = nil
+				}
 
 				if isMessageComposerLoading {
 					Color.black.opacity(0.4)
@@ -366,8 +357,8 @@ struct RecipientRuleListScreen: View {
 							.multilineTextAlignment(.center)
 							.font(.system(size: 14))
 
-						if !batchProgressText.isEmpty {
-							Text(batchProgressText)
+						if let session = sendSession, session.batchCount > 1 {
+							Text(String(format: "send.batch.progress".localized(), session.batchNumber, session.batchCount, request.recipients.count))
 								.foregroundColor(.white.opacity(0.8))
 								.multilineTextAlignment(.center)
 								.font(.system(size: 12))
@@ -380,11 +371,10 @@ struct RecipientRuleListScreen: View {
 
 	var body: some View {
 		primaryContent
-		.sheet(isPresented: $showingSendConfirmationSheet) {
-			sendConfirmationSheet
-		}
-		.onChange(of: messageComposerState) {
-			handleMessageComposerStateChange()
+		.sheet(isPresented: $showingSendConfirmationSheet, onDismiss: handleSendConfirmationDismiss) {
+			if let session = sendSession {
+				sendConfirmationSheet(for: session)
+			}
 		}
         .onChange(of: state, { _, newState in
             handleStateChange(newState)
@@ -469,59 +459,31 @@ struct RecipientRuleListScreen: View {
 		}
     }
 
-	private func handleMessageComposerStateChange() {
-            guard messageComposerState != .unknown else {
-                return
-            }
+	private func handleComposerDismiss() {
+		guard let session = sendSession, session.isComposing else { return }
+		// A sheet dismissal without a MessageUI result did not send the batch.
+		let outcome = composerOutcome ?? .cancelled
+		composerOutcome = nil
+		isMessageComposerLoading = false
+		recordHistoryOutcome(outcome, batchCount: session.recipients.count)
 
-			print("rule list screen detect message composer dismission. state[\(messageComposerState)]")
-			// 배치 전송 처리: 사용자가 취소하지 않은 경우 다음 배치를 자동 진행
-			let outcome = composerOutcome()
-			let sentBatchCount = viewModel.phoneNumbers.count
-			if isBatchSending {
-				recordHistoryOutcome(outcome, batchCount: sentBatchCount)
-				let isCancelled = outcome != .sent
+		if outcome == .sent, sendSession?.advanceAfterSend() == true {
+			presentSendConfirmation()
+			return
+		}
 
-				if isCancelled {
-					// 사용자가 취소하면 배치 전송 중단
-					isBatchSending = false
-					allPhoneNumbers = []
-					currentBatchIndex = 0
-				} else {
-					let isBatchComplete = presentNextBatch()
-					// 배치 마지막 전송 완료 시에만 카운트 증가 + 리뷰 요청 + 전면 광고
-					if isBatchComplete {
-						LSDefaults.increaseMessageSentCount()
-						if reviewManager.canShow {
-							reviewManager.show()
-						}
-						presentFullAdThen {}
-					}
-				}
-
-                messageComposerState = .unknown
-                return
-			}
-
-			// 발송 성공 시 카운트 증가 후 5회째에서 성공 팝업 + 리뷰 요청
-			recordHistoryOutcome(outcome, batchCount: sentBatchCount)
-			let isSent = outcome == .sent
-
-			if isSent {
-				LSDefaults.increaseMessageSentCount()
-				// 5회 성공 시에만 App Store 리뷰 요청
-				if reviewManager.canShow {
-					reviewManager.show()
-				}
-				presentFullAdThen {}
-			}
-			messageComposerState = .unknown
-		
+		finishSendSession()
+		guard outcome == .sent else { return }
+		LSDefaults.increaseMessageSentCount()
+		if reviewManager.canShow {
+			reviewManager.show()
+		}
+		presentFullAdThen {}
 	}
 
 	/// Maps the composer result to a history outcome. The simulator cannot return .sent, so DEBUG treats .cancelled as sent.
-	private func composerOutcome() -> SendHistoryRules.BatchOutcome {
-		switch messageComposerState {
+	private func historyOutcome(for state: MessageComposeState) -> SendHistoryRules.BatchOutcome {
+		switch state {
 		case .sent:
 			return .sent
 		case .failed:
@@ -541,14 +503,14 @@ struct RecipientRuleListScreen: View {
 		Set(rules.filter(\.enabled).map { $0.ensureUUID() })
 	}
 
-	private func beginHistoryRecordIfNeeded() {
+	private func beginHistoryRecordIfNeeded(totalRecipientCount: Int, messageBody: String?) {
 		guard currentHistory == nil else { return }
 		let enabled = rules.filter(\.enabled)
 		let record = SendHistory(
 			filterNames: enabled.map { $0.title ?? "" },
 			filterIDs: enabled.map { $0.ensureUUID() },
-			totalCount: totalRecipientCount > 0 ? totalRecipientCount : viewModel.phoneNumbers.count,
-			body: pendingComposerBody ?? ""
+			totalCount: totalRecipientCount,
+			body: messageBody ?? ""
 		)
 		modelContext.insert(record)
 		for stale in SendHistoryRules.overflow(histories.filter { $0.id != record.id }.sorted { $0.date > $1.date }, cap: SendHistoryRules.maxRecords - 1) {
@@ -609,20 +571,20 @@ struct RecipientRuleListScreen: View {
 		return messageTemplates.first { $0.persistentModelID == selectedTemplateID }
 	}
 
-	private var sendConfirmationSheet: some View {
+	private func sendConfirmationSheet(for session: SendBatchSession) -> some View {
 		SendConfirmationSheet(
-			recipientCount: totalRecipientCount,
-			batchRecipientCount: viewModel.phoneNumbers.count,
-			batchSize: batchSize,
-			activeBatchNumber: activeBatchNumber,
-			totalBatchCount: totalBatchCount,
+			recipientCount: session.totalRecipientCount,
+			batchRecipientCount: session.recipients.count,
+			batchSize: SendBatchSession.batchSize,
+			activeBatchNumber: session.batchNumber,
+			totalBatchCount: session.batchCount,
 			templates: messageTemplates,
 			duplicateSentDate: duplicateSentDate,
-			skippedFilterCount: activeBatchNumber == 1 ? resendSkippedCount : 0,
+			skippedFilterCount: session.batchNumber == 1 ? session.resendSkippedCount : 0,
 			selectedTemplateID: $selectedTemplateID,
 			onManageTemplates: { presentTemplateManager(startsWithEditor: false) },
 			onCreateTemplate: { presentTemplateManager(startsWithEditor: true) },
-			onCancel: cancelSendConfirmation,
+			onCancel: { showingSendConfirmationSheet = false },
 			onContinue: continueFromSendConfirmation
 		)
 		.readHeight { height in
@@ -671,12 +633,7 @@ struct RecipientRuleListScreen: View {
 	}
 
     private func onSendMessage(allowAll: Bool = false, resendBody resendMessage: String? = nil, skippedCount: Int = 0) {
-
-        resendBody = resendMessage
-
-        resendSkippedCount = skippedCount
-
-        currentHistory = nil
+        guard !isPreparingMessageView, sendSession == nil else { return }
         // 규칙이 설정되었는지 확인
         let enabledRules = rules.filter { $0.enabled }
         if enabledRules.isEmpty && !allowAll {
@@ -690,28 +647,12 @@ struct RecipientRuleListScreen: View {
 
         Task { @MainActor in
             defer { isPreparingMessageView = false }
-            do {
-				let _phoneNumbers = try await viewModel.phoneNumbers(for: rules, allowAll: allowAll)
-				let phoneNumbers = Array(_phoneNumbers)
-
-				if phoneNumbers.count > batchSize {
-					allPhoneNumbers = phoneNumbers
-					isBatchSending = true
-					currentBatchIndex = 0
-					totalRecipientCount = phoneNumbers.count
-					totalBatchCount = Int(ceil(Double(phoneNumbers.count) / Double(batchSize)))
-					presentNextBatch()
-				} else {
-					// 소량이면 단일 표시
-					viewModel.phoneNumbers = phoneNumbers
-					totalRecipientCount = phoneNumbers.count
-					totalBatchCount = 1
-					activeBatchNumber = 1
-					batchProgressText = ""
-					presentSendConfirmation()
-				}
-            } catch let sendMessageError as SendError {
-                switch sendMessageError {
+            do throws(SendError) {
+				let recipients = try await viewModel.phoneNumbers(for: rules, allowAll: allowAll)
+				sendSession = SendBatchSession(recipients: recipients, resendBody: resendMessage, resendSkippedCount: skippedCount)
+				presentSendConfirmation()
+            } catch {
+                switch error {
                     case .noRulesEnabled:
                         alertMessage = "There is no activated Rules for Reciepients.\nAll Contacts will receive Message.".localized()
                         showingAlert = true
@@ -724,37 +665,8 @@ struct RecipientRuleListScreen: View {
         }
     }
 
-	@discardableResult private func presentNextBatch() -> Bool {
-		guard isBatchSending else { return false }
-		let start = currentBatchIndex * batchSize
-		guard start < allPhoneNumbers.count else {
-			isBatchSending = false
-			allPhoneNumbers = []
-			currentBatchIndex = 0
-			activeBatchNumber = 1
-			totalBatchCount = 1
-			totalRecipientCount = 0
-			batchProgressText = ""
-			return true
-		}
-		let end = min(start + batchSize, allPhoneNumbers.count)
-		let batch = Array(allPhoneNumbers[start..<end])
-		let totalBatches = Int(ceil(Double(allPhoneNumbers.count) / Double(batchSize)))
-		let currentNumber = currentBatchIndex + 1
-		totalRecipientCount = allPhoneNumbers.count
-		totalBatchCount = totalBatches
-		activeBatchNumber = currentNumber
-		batchProgressText = String(format: "send.batch.progress".localized(), currentNumber, totalBatches, batch.count)
-		viewModel.phoneNumbers = batch
-		presentSendConfirmation()
-		currentBatchIndex += 1
-		return false
-	}
-
 	private func presentSendConfirmation() {
-		isMessageComposerLoading = false
-		composerRequest = nil
-		duplicateSentDate = activeBatchNumber == 1
+		duplicateSentDate = sendSession?.batchNumber == 1
 			? SendHistoryRules.duplicateDate(
 				in: histories.map { (date: $0.date, filterIDs: $0.filterIDs, sentCount: $0.sentCount) },
 				enabledFilterIDs: enabledFilterIDs()
@@ -763,49 +675,43 @@ struct RecipientRuleListScreen: View {
 		showingSendConfirmationSheet = true
 	}
 
-	private func cancelSendConfirmation() {
-		showingSendConfirmationSheet = false
+	private func finishSendSession() {
+		sendSession = nil
 		currentHistory = nil
-		resendBody = nil
-		resendSkippedCount = 0
+		selectedTemplateID = nil
 		duplicateSentDate = nil
-		isBatchSending = false
-		allPhoneNumbers = []
-		currentBatchIndex = 0
-		activeBatchNumber = 1
-		totalBatchCount = 1
-		totalRecipientCount = 0
-		batchProgressText = ""
 	}
 
 	private func continueFromSendConfirmation() {
-		pendingComposerBody = selectedTemplate?.body ?? resendBody
+		let messageBody = selectedTemplate?.body ?? sendSession?.resendBody
+		sendSession?.confirm(messageBody: messageBody)
 		showingSendConfirmationSheet = false
-		Task { @MainActor in
-			try? await Task.sleep(for: .milliseconds(250))
-			presentMessageComposer()
+	}
+
+	private func handleSendConfirmationDismiss() {
+		switch sendSession?.confirmationDismissed() {
+		case .cancelled:
+			recordHistoryOutcome(.cancelled, batchCount: 0)
+			finishSendSession()
+		case .openComposer(let messageBody):
+			presentMessageComposer(messageBody: messageBody)
+		case nil:
+			break
 		}
 	}
 
-	@discardableResult private func presentMessageComposer() -> Bool {
+	private func presentMessageComposer(messageBody: String?) {
+		guard let session = sendSession else { return }
 		guard MFMessageComposeViewController.canSendText() else {
-			isBatchSending = false
-			allPhoneNumbers = []
-			currentBatchIndex = 0
-			activeBatchNumber = 1
-			totalBatchCount = 1
-			totalRecipientCount = 0
-			batchProgressText = ""
-			isMessageComposerLoading = false
-			composerRequest = nil
+			recordHistoryOutcome(.failed, batchCount: 0)
+			finishSendSession()
 			showingMessageUnavailableAlert = true
-			return false
+			return
 		}
 
-		beginHistoryRecordIfNeeded()
+		beginHistoryRecordIfNeeded(totalRecipientCount: session.totalRecipientCount, messageBody: messageBody)
 		isMessageComposerLoading = true
-		composerRequest = MessageComposerRequest(recipients: viewModel.phoneNumbers, messageBody: pendingComposerBody)
-		return true
+		composerRequest = MessageComposerRequest(recipients: session.recipients, messageBody: messageBody)
 	}
 }
 
