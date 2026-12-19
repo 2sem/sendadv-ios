@@ -12,15 +12,15 @@ public enum MessageComposeState {
 struct MessageComposerView: UIViewControllerRepresentable {
     let recipients: [String]
     var messageBody: String? = nil
-    @Binding var composeState: MessageComposeState
     @Binding var isLoading: Bool
+    let onFinish: (MessageComposeState) -> Void
     
     func makeUIViewController(context: Context) -> UIViewController {
         guard MFMessageComposeViewController.canSendText() else {
             let controller = UIViewController()
             Task { @MainActor in
                 isLoading = false
-                composeState = .failed
+                onFinish(.failed)
             }
             return controller
         }
@@ -66,33 +66,28 @@ struct MessageComposerView: UIViewControllerRepresentable {
             keyboardCancellable?.cancel()
             keyboardCancellable = nil
             
-            controller.dismiss(animated: true) {
-                // Convert MFMessageComposeResult to MessageComposeState
-                let state: MessageComposeState
-                switch result {
-                case .sent:
-                    state = .sent
-                case .cancelled:
-                    state = .cancelled
-                case .failed:
-                    state = .failed
-                @unknown default:
-                    state = .unknown
-                }
-                
-                // Update binding with new state
-                self.parent.composeState = state
+            let state: MessageComposeState
+            switch result {
+            case .sent:
+                state = .sent
+            case .cancelled:
+                state = .cancelled
+            case .failed:
+                state = .failed
+            @unknown default:
+                state = .unknown
             }
+            // Report the result before the SwiftUI owner dismisses the sheet.
+            parent.onFinish(state)
         }
     }
 }
 
 // Preview Provider for SwiftUI previews
 struct MessageComposerView_Previews: PreviewProvider {
-    @State static var composeState: MessageComposeState = .unknown
     @State static var isLoading: Bool = true
     
     static var previews: some View {
-        MessageComposerView(recipients: ["010-1234-5678"], composeState: $composeState, isLoading: $isLoading)
+        MessageComposerView(recipients: ["010-1234-5678"], isLoading: $isLoading) { _ in }
     }
 }
